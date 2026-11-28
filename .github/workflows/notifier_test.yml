@@ -2,39 +2,96 @@ name: Surebet Scraper
 
 on:
   schedule:
-    # Runs every 4 hours. The script has an infinite loop that will run until GitHub Action's 6-hour timeout,
-    # then this cron schedule will start it up again.
+    # Safety-net watchdog every 4 hours in case auto-chaining misses a cycle.
     - cron: '0 */4 * * *'
   workflow_dispatch:
 
 concurrency:
-  # Ensure only one instance of the scraper runs at a time
+  # Keep only one instance running, but NEVER kill an active run when cron fires.
   group: surebet-scraper
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   run-scraper:
     runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      actions: write
+      contents: read
+
     steps:
+      - name: Check Skip Job
+        id: check_skip
+        env:
+          SKIP_JOB_ENV: ${{ secrets.SKIP_JOB || vars.SKIP_JOB || 'false' }}
+        run: |
+          if [ "$SKIP_JOB_ENV" = "true" ]; then
+            echo "should_skip=true" >> "$GITHUB_OUTPUT"
+            echo "⚠️ Job is paused via SKIP_JOB=true. Auto-chaining is halted."
+          else
+            echo "should_skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate and Prepare Repository Target
+        if: steps.check_skip.outputs.should_skip != 'true'
+        id: repo_prep
+        env:
+          RAW_REPO: ${{ secrets.PRIVATE_REPO_NAME || vars.PRIVATE_REPO_NAME }}
+          HAS_TOKEN: ${{ (secrets.PRIVATE_REPO_TOKEN != '' || vars.PRIVATE_REPO_TOKEN != '') && 'true' || 'false' }}
+        run: |
+          if [ "$HAS_TOKEN" != "true" ]; then
+            echo "::error::PRIVATE_REPO_TOKEN secret is missing."
+            exit 1
+          fi
+          if [ -z "$RAW_REPO" ]; then
+            echo "::error::PRIVATE_REPO_NAME secret/variable is missing."
+            exit 1
+          fi
+          CLEAN_REPO=$(echo "$RAW_REPO" | sed -e 's|https://github.com/||g' -e 's|http://github.com/||g' -e 's|\.git$||g' -e 's|^/||g' -e 's|/$||g')
+          echo "target_repo=$CLEAN_REPO" >> "$GITHUB_OUTPUT"
+
       - name: Checkout Private Repo
+        if: steps.check_skip.outputs.should_skip != 'true'
         uses: actions/checkout@v4
         with:
-          repository: ${{ secrets.PRIVATE_REPO_NAME }}
-          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          repository: ${{ steps.repo_prep.outputs.target_repo }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN || vars.PRIVATE_REPO_TOKEN }}
           ref: main
 
       - name: Setup Python
+        if: steps.check_skip.outputs.should_skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          
+
+      - name: Cache Pip Packages
+        if: steps.check_skip.outputs.should_skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-scraper-${{ runner.os }}-py311-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            pip-scraper-${{ runner.os }}-py311-
+
+      - name: Cache Playwright Browsers
+        if: steps.check_skip.outputs.should_skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            playwright-${{ runner.os }}-
+
       - name: Install dependencies
+        if: steps.check_skip.outputs.should_skip != 'true'
         run: |
           python -m pip install --upgrade pip
           pip install playwright playwright-stealth python-dotenv requests
           python -m playwright install chromium --with-deps
 
       - name: Run Scraper
+        if: steps.check_skip.outputs.should_skip != 'true'
+        id: run_scraper
         env:
           # Pulling proxy and discord settings from GitHub Secrets
           PROXY_IP_ROMANIA: ${{ secrets.PROXY_IP_ROMANIA }}
@@ -42,16 +99,137 @@ jobs:
           PROXY_PORT: ${{ secrets.PROXY_PORT }}
           PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
           PROXY_PASSWORD: ${{ secrets.PROXY_PASSWORD }}
-          LOGS_WEBHOOK_URL: ${{ secrets.LOGS_WEBHOOK_URL }}
-          USE_PROXY: ${{ secrets.USE_PROXY || 'false' }}
+          LOGS_WEBHOOK_URL: ${{ secrets.LOGS_WEBHOOK_URL || vars.LOGS_WEBHOOK_URL || '' }}
+          USE_PROXY: ${{ secrets.USE_PROXY || vars.USE_PROXY || 'false' }}
           AUTH_STATE_JSON: ${{ secrets.AUTH_STATE_JSON }}
+          MAX_RUNTIME_HOURS: ${{ secrets.MAX_RUNTIME_HOURS || vars.MAX_RUNTIME_HOURS || '5' }}
           # To ensure logs are streamed to GitHub Actions console immediately
-          PYTHONUNBUFFERED: 1 
+          PYTHONUNBUFFERED: '1'
+          PYTHONIOENCODING: 'utf-8'
+          GITHUB_ACTIONS: 'true'
         run: |
           # Write auth state if provided via secret
           if [ -n "$AUTH_STATE_JSON" ]; then
             echo "$AUTH_STATE_JSON" > auth_state.json
           fi
-          
-          # Run the scraper
-          xvfb-run -a python surebet_scraper.py || true
+
+          RUNTIME_SECONDS=$(python3 -c "
+          import os
+          try:
+              h = float(os.environ.get('MAX_RUNTIME_HOURS', '5') or '5')
+          except Exception:
+              h = 5.0
+          h = max(0.05, min(h, 5.5))
+          print(int(h * 3600))
+          ")
+          echo "🚀 Starting surebet_scraper.py with cycle limit of ${RUNTIME_SECONDS}s..."
+
+          START_TS=$(date +%s)
+          set +e
+          xvfb-run -a timeout --signal=TERM --kill-after=30s "${RUNTIME_SECONDS}s" python surebet_scraper.py
+          EXIT_CODE=$?
+          set -e
+          END_TS=$(date +%s)
+          ELAPSED=$((END_TS - START_TS))
+
+          echo "elapsed_seconds=${ELAPSED}" >> "$GITHUB_OUTPUT"
+          echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+
+          if [ "$EXIT_CODE" -eq 124 ] || [ "$EXIT_CODE" -eq 143 ]; then
+            echo "✅ Planned cycle runtime (${RUNTIME_SECONDS}s) reached cleanly. Handing off to next runner."
+          elif [ "$EXIT_CODE" -eq 0 ]; then
+            echo "✅ Scraper exited cleanly after ${ELAPSED}s. Handing off to next runner."
+          else
+            echo "::warning::Scraper exited unexpectedly with code ${EXIT_CODE} after ${ELAPSED}s. Triggering restart..."
+          fi
+
+      - name: Trigger Next Run (24/7 Perpetual Auto-Chaining)
+        if: always() && steps.check_skip.outputs.should_skip != 'true'
+        continue-on-error: true
+        env:
+          GH_DEFAULT_TOKEN: ${{ github.token }}
+          GH_PAT_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN || vars.PRIVATE_REPO_TOKEN || '' }}
+          WORKFLOW_FILE: 'noti.yml'
+          ELAPSED_SECONDS: ${{ steps.run_scraper.outputs.elapsed_seconds || '0' }}
+          EXIT_CODE: ${{ steps.run_scraper.outputs.exit_code || '0' }}
+        run: |
+          # Backoff if the scraper failed immediately so we don't tight-loop on persistent errors
+          if [ "${ELAPSED_SECONDS}" -lt 60 ] && [ "${EXIT_CODE}" != "124" ] && [ "${EXIT_CODE}" != "0" ]; then
+            echo "⏳ Short failure detected (${ELAPSED_SECONDS}s). Cooling down 60s before restart..."
+            sleep 60
+          else
+            sleep 10
+          fi
+
+          target_workflow="${WORKFLOW_FILE}"
+          if [ -n "$GITHUB_WORKFLOW_REF" ]; then
+            extracted=$(echo "$GITHUB_WORKFLOW_REF" | sed -e 's|.*\.github/workflows/||' -e 's|@.*||')
+            if [ -n "$extracted" ]; then
+              target_workflow="$extracted"
+            fi
+          fi
+
+          check_queued() {
+            local tok="$1"
+            [ -z "$tok" ] && echo "-1" && return
+            local resp
+            resp=$(curl -sS -H "Authorization: Bearer $tok" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/${target_workflow}/runs?status=queued&per_page=5" 2>/dev/null || true)
+            python3 -c '
+          import json, sys
+          try:
+              d = json.loads(sys.argv[1])
+              if "workflow_runs" in d:
+                  print(len(d["workflow_runs"]))
+              else:
+                  print(-1)
+          except Exception:
+              print(-1)
+          ' "$resp"
+          }
+
+          queued_count=$(check_queued "$GH_DEFAULT_TOKEN")
+          if [ "$queued_count" -lt 0 ] && [ -n "$GH_PAT_TOKEN" ]; then
+            queued_count=$(check_queued "$GH_PAT_TOKEN")
+          fi
+
+          if [ "$queued_count" -gt 0 ]; then
+            echo "ℹ️ A queued run (${queued_count}) is already waiting in concurrency group; skipping duplicate dispatch."
+            exit 0
+          fi
+
+          dispatch_with_token() {
+            local tok="$1"
+            [ -z "$tok" ] && return 1
+            local url="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/${target_workflow}/dispatches"
+            local ref="${GITHUB_REF_NAME:-main}"
+            local code
+            code=$(curl -s -w "%{http_code}" -o /dev/null -X POST \
+              -H "Authorization: Bearer $tok" \
+              -H "Accept: application/vnd.github+json" \
+              "$url" -d "{\"ref\":\"$ref\"}")
+            if [ "$code" = "204" ]; then
+              return 0
+            fi
+            echo "⚠️ Dispatch returned HTTP $code"
+            return 1
+          }
+
+          dispatched=false
+          if dispatch_with_token "$GH_DEFAULT_TOKEN"; then
+            echo "✅ Next 24/7 run dispatched via GITHUB_TOKEN!"
+            dispatched=true
+          elif dispatch_with_token "$GH_PAT_TOKEN"; then
+            echo "✅ Next 24/7 run dispatched via PRIVATE_REPO_TOKEN!"
+            dispatched=true
+          elif command -v gh >/dev/null 2>&1; then
+            if GH_TOKEN="$GH_DEFAULT_TOKEN" gh workflow run "$target_workflow" --repo "$GITHUB_REPOSITORY" --ref "${GITHUB_REF_NAME:-main}"; then
+              echo "✅ Next 24/7 run dispatched via gh CLI!"
+              dispatched=true
+            fi
+          fi
+
+          if [ "$dispatched" != "true" ]; then
+            echo "⚠️ Could not auto-dispatch next run; cron schedule will restart it."
+          fi
