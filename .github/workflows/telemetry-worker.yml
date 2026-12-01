@@ -1,0 +1,113 @@
+name: Telemetry Stream Sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      runtime_hours:
+        description: "Worker slice duration in hours before seamless handoff (default 5.5)"
+        required: false
+        default: ""
+      skip_job:
+        description: "Set to 'true' to pause execution without disabling the workflow"
+        required: false
+        default: "false"
+  schedule:
+    # Watchdog backstop every 6h in case a previous handoff fails unexpectedly
+    - cron: "0 */6 * * *"
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: telemetry-stream-sync
+  cancel-in-progress: false
+
+jobs:
+  stream-worker:
+    name: Sync Worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    if: ${{ github.event.inputs.skip_job != 'true' && secrets.SKIP_JOB != 'true' && vars.SKIP_JOB != 'true' }}
+
+    steps:
+      - name: Checkout runtime workspace
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.PRIVATE_REPO_NAME || vars.PRIVATE_REPO_NAME }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: app
+
+      - name: Setup Python environment
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install transport dependencies
+        run: python -m pip install --no-cache-dir curl_cffi websockets
+
+      - name: Run streaming worker slice
+        id: worker_run
+        working-directory: app
+        env:
+          PYTHONUNBUFFERED: "1"
+          MAX_RUNTIME_HOURS: ${{ github.event.inputs.runtime_hours || vars.MAX_RUNTIME_HOURS || '5.5' }}
+          USE_PROXY: ${{ secrets.USE_PROXY || vars.USE_PROXY || 'true' }}
+          PROXY_SCHEME: ${{ vars.PROXY_SCHEME || 'http' }}
+          PROXY_PORT: ${{ secrets.PROXY_PORT || vars.PROXY_PORT || '' }}
+          PROXY_USERNAME: ${{ secrets.PROXY_USERNAME || vars.PROXY_USERNAME || '' }}
+          PROXY_PASSWORD: ${{ secrets.PROXY_PASSWORD || '' }}
+          PROXY_IPS: ${{ secrets.PROXY_IPS || vars.PROXY_IPS || '' }}
+          PROXY_IP: ${{ secrets.PROXY_IP || vars.PROXY_IP || '' }}
+          PROXY_IP_1: ${{ secrets.PROXY_IP_1 || '' }}
+          PROXY_IP_2: ${{ secrets.PROXY_IP_2 || '' }}
+          PROXY_IP_3: ${{ secrets.PROXY_IP_3 || '' }}
+          PROXY_IP_ROMANIA: ${{ secrets.PROXY_IP_ROMANIA || '' }}
+          PROXY_IP_CZECHIA: ${{ secrets.PROXY_IP_CZECHIA || '' }}
+          PROXY_FEED_A: ${{ secrets.PROXY_FEED_A || '' }}
+          PROXY_FEED_B: ${{ secrets.PROXY_FEED_B || '' }}
+          ENABLE_CONSOLE_LOGS: ${{ secrets.ENABLE_CONSOLE_LOGS || vars.ENABLE_CONSOLE_LOGS || 'false' }}
+          ENABLE_DISCORD_LOGS: ${{ secrets.ENABLE_DISCORD_LOGS || vars.ENABLE_DISCORD_LOGS || 'true' }}
+          LOGS_WEBHOOK_URL: ${{ secrets.LOGS_WEBHOOK_URL || '' }}
+          QUIET_STATUS_LOGS: ${{ vars.QUIET_STATUS_LOGS || 'true' }}
+          EXPIRED_ONLY: ${{ vars.EXPIRED_ONLY || '' }}
+          FEED_A_DOMAIN: ${{ secrets.FEED_A_DOMAIN || vars.FEED_A_DOMAIN || '' }}
+          FEED_A_FALLBACK: ${{ secrets.FEED_A_FALLBACK || vars.FEED_A_FALLBACK || '' }}
+          FEED_A_TOKEN: ${{ secrets.FEED_A_TOKEN || '' }}
+          AUTH_STATE_JSON: ${{ secrets.AUTH_STATE_JSON || '' }}
+          MIN_EDGE_PCT: ${{ vars.MIN_EDGE_PCT || '' }}
+          MAX_EDGE_PCT: ${{ vars.MAX_EDGE_PCT || '' }}
+          MIN_LIQ_USD: ${{ vars.MIN_LIQ_USD || '' }}
+          MIN_ACTIVE_SECONDS: ${{ vars.MIN_ACTIVE_SECONDS || '' }}
+          INCLUDE_FEES: ${{ vars.INCLUDE_FEES || '' }}
+        run: |
+          RUNTIME_SECS=$(python -c "import os; h=float(os.environ.get('MAX_RUNTIME_HOURS') or '5.5'); print(max(60, int(h * 3600)))")
+          set +e
+          timeout --signal=SIGTERM "${RUNTIME_SECS}s" python stream_sync_worker.py
+          rc=$?
+          if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]; then
+            exit 0
+          fi
+          exit "$rc"
+
+      - name: Schedule next worker slice
+        if: ${{ always() && !cancelled() && github.event.inputs.skip_job != 'true' && secrets.SKIP_JOB != 'true' && vars.SKIP_JOB != 'true' && secrets.DISABLE_LOOP != 'true' && vars.DISABLE_LOOP != 'true' }}
+        env:
+          GH_API_TOKEN: ${{ secrets.GH_PAT || github.token }}
+          WORKER_OUTCOME: ${{ steps.worker_run.outcome }}
+        run: |
+          if [ "${WORKER_OUTCOME}" != "success" ]; then
+            sleep 30
+          fi
+          WORKFLOW_FILE=$(python -c "import os; ref=os.environ.get('GITHUB_WORKFLOW_REF',''); p=ref.split('@')[0].split('/'); print(p[-1] if p and p[-1].endswith(('.yml','.yaml')) else 'telemetry-worker.yml')")
+          QUEUED=$(curl -sS -H "Authorization: Bearer ${GH_API_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/${WORKFLOW_FILE}/runs?status=queued&per_page=5" \
+            | python -c "import sys, json; print(json.load(sys.stdin).get('total_count', 0))" 2>/dev/null || echo "0")
+          if [ "${QUEUED}" = "0" ]; then
+            curl -sf -X POST \
+              -H "Authorization: Bearer ${GH_API_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/workflows/${WORKFLOW_FILE}/dispatches" \
+              -d "{\"ref\":\"${{ github.ref_name }}\"}" || true
+          fi
