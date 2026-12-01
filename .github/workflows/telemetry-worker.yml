@@ -81,7 +81,6 @@ jobs:
           FEED_A_DOMAIN: ${{ secrets.FEED_A_DOMAIN || vars.FEED_A_DOMAIN || '' }}
           FEED_A_FALLBACK: ${{ secrets.FEED_A_FALLBACK || vars.FEED_A_FALLBACK || '' }}
           FEED_A_TOKEN: ${{ secrets.FEED_A_TOKEN || '' }}
-          AUTH_STATE_JSON: ${{ secrets.AUTH_STATE_JSON || '' }}
           MIN_EDGE_PCT: ${{ vars.MIN_EDGE_PCT || '' }}
           MAX_EDGE_PCT: ${{ vars.MAX_EDGE_PCT || '' }}
           MIN_LIQ_USD: ${{ vars.MIN_LIQ_USD || '' }}
