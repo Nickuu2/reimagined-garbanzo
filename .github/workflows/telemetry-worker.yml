@@ -94,6 +94,8 @@ jobs:
           MIN_LIQ_USD: ${{ vars.MIN_LIQ_USD || '' }}
           MIN_ACTIVE_SECONDS: ${{ vars.MIN_ACTIVE_SECONDS || '' }}
           INCLUDE_FEES: ${{ vars.INCLUDE_FEES || '' }}
+          DEDUP_UNIQUE_ARBS: ${{ vars.DEDUP_UNIQUE_ARBS || '' }}
+          DEDUP_ROI_JUMP_PCT: ${{ vars.DEDUP_ROI_JUMP_PCT || '' }}
         run: |
           if [ ! -f "${ENV_FILE}" ]; then
             echo "ERROR: ${ENV_FILE} not found in $(pwd)" >&2
