@@ -58,9 +58,10 @@ jobs:
         working-directory: app
         env:
           PYTHONUNBUFFERED: "1"
-          MAX_RUNTIME_HOURS: ${{ github.event.inputs.runtime_hours || vars.MAX_RUNTIME_HOURS || '5.5' }}
-          USE_PROXY: ${{ secrets.USE_PROXY || vars.USE_PROXY || 'true' }}
-          PROXY_SCHEME: ${{ vars.PROXY_SCHEME || 'http' }}
+          ENV_FILE: ".env.stake_poly"
+          MAX_RUNTIME_HOURS: ${{ github.event.inputs.runtime_hours || vars.MAX_RUNTIME_HOURS || '' }}
+          USE_PROXY: ${{ secrets.USE_PROXY || vars.USE_PROXY || '' }}
+          PROXY_SCHEME: ${{ vars.PROXY_SCHEME || '' }}
           PROXY_PORT: ${{ secrets.PROXY_PORT || vars.PROXY_PORT || '' }}
           PROXY_USERNAME: ${{ secrets.PROXY_USERNAME || vars.PROXY_USERNAME || '' }}
           PROXY_PASSWORD: ${{ secrets.PROXY_PASSWORD || '' }}
@@ -73,10 +74,10 @@ jobs:
           PROXY_IP_CZECHIA: ${{ secrets.PROXY_IP_CZECHIA || '' }}
           PROXY_FEED_A: ${{ secrets.PROXY_FEED_A || '' }}
           PROXY_FEED_B: ${{ secrets.PROXY_FEED_B || '' }}
-          ENABLE_CONSOLE_LOGS: ${{ secrets.ENABLE_CONSOLE_LOGS || vars.ENABLE_CONSOLE_LOGS || 'false' }}
-          ENABLE_DISCORD_LOGS: ${{ secrets.ENABLE_DISCORD_LOGS || vars.ENABLE_DISCORD_LOGS || 'true' }}
+          ENABLE_CONSOLE_LOGS: ${{ secrets.ENABLE_CONSOLE_LOGS || vars.ENABLE_CONSOLE_LOGS || '' }}
+          ENABLE_DISCORD_LOGS: ${{ secrets.ENABLE_DISCORD_LOGS || vars.ENABLE_DISCORD_LOGS || '' }}
           LOGS_WEBHOOK_URL: ${{ secrets.LOGS_WEBHOOK_URL || '' }}
-          QUIET_STATUS_LOGS: ${{ vars.QUIET_STATUS_LOGS || 'true' }}
+          QUIET_STATUS_LOGS: ${{ vars.QUIET_STATUS_LOGS || '' }}
           EXPIRED_ONLY: ${{ vars.EXPIRED_ONLY || '' }}
           FEED_A_DOMAIN: ${{ secrets.FEED_A_DOMAIN || vars.FEED_A_DOMAIN || '' }}
           FEED_A_FALLBACK: ${{ secrets.FEED_A_FALLBACK || vars.FEED_A_FALLBACK || '' }}
@@ -87,6 +88,34 @@ jobs:
           MIN_ACTIVE_SECONDS: ${{ vars.MIN_ACTIVE_SECONDS || '' }}
           INCLUDE_FEES: ${{ vars.INCLUDE_FEES || '' }}
         run: |
+          if [ ! -f "${ENV_FILE}" ]; then
+            echo "ERROR: ${ENV_FILE} not found in $(pwd)" >&2
+            exit 1
+          fi
+          eval "$(python - <<'PY'
+          import os, re, shlex
+
+          env_file = os.environ["ENV_FILE"]
+          with open(env_file, "r", encoding="utf-8") as f:
+              for raw in f:
+                  line = raw.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  if line.startswith("export "):
+                      line = line[len("export "):].strip()
+                  if "=" not in line:
+                      continue
+                  k, v = line.split("=", 1)
+                  k = k.strip()
+                  v = v.strip()
+                  if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+                      continue
+                  if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                      v = v[1:-1]
+                  if not os.environ.get(k):
+                      print(f"export {k}={shlex.quote(v)}")
+          PY
+          )"
           RUNTIME_SECS=$(python -c "import os; h=float(os.environ.get('MAX_RUNTIME_HOURS') or '5.5'); print(max(60, int(h * 3600)))")
           set +e
           timeout --signal=SIGTERM "${RUNTIME_SECS}s" python stream_sync_worker.py
