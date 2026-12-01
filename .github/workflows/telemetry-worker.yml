@@ -76,7 +76,7 @@ jobs:
           PROXY_FEED_B: ${{ secrets.PROXY_FEED_B || '' }}
           ENABLE_CONSOLE_LOGS: ${{ secrets.ENABLE_CONSOLE_LOGS || vars.ENABLE_CONSOLE_LOGS || '' }}
           ENABLE_DISCORD_LOGS: ${{ secrets.ENABLE_DISCORD_LOGS || vars.ENABLE_DISCORD_LOGS || '' }}
-          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL || '' }}
+          POLY_WEBHOOK_URL: ${{ secrets.POLY_WEBHOOK_URL || '' }}
           QUIET_STATUS_LOGS: ${{ vars.QUIET_STATUS_LOGS || '' }}
           EXPIRED_ONLY: ${{ vars.EXPIRED_ONLY || '' }}
           FEED_A_DOMAIN: ${{ secrets.FEED_A_DOMAIN || vars.FEED_A_DOMAIN || '' }}
