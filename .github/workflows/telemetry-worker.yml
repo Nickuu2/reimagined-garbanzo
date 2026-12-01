@@ -28,10 +28,14 @@ jobs:
     name: Sync Worker
     runs-on: ubuntu-latest
     timeout-minutes: 355
-    if: ${{ github.event.inputs.skip_job != 'true' && secrets.SKIP_JOB != 'true' && vars.SKIP_JOB != 'true' }}
+    if: ${{ github.event.inputs.skip_job != 'true' && vars.SKIP_JOB != 'true' }}
+    env:
+      SECRET_SKIP_JOB: ${{ secrets.SKIP_JOB }}
+      SECRET_DISABLE_LOOP: ${{ secrets.DISABLE_LOOP }}
 
     steps:
       - name: Checkout runtime workspace
+        if: ${{ env.SECRET_SKIP_JOB != 'true' }}
         uses: actions/checkout@v4
         with:
           repository: ${{ secrets.PRIVATE_REPO_NAME || vars.PRIVATE_REPO_NAME }}
@@ -39,15 +43,18 @@ jobs:
           path: app
 
       - name: Setup Python environment
+        if: ${{ env.SECRET_SKIP_JOB != 'true' }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Install transport dependencies
+        if: ${{ env.SECRET_SKIP_JOB != 'true' }}
         run: python -m pip install --no-cache-dir curl_cffi websockets
 
       - name: Run streaming worker slice
         id: worker_run
+        if: ${{ env.SECRET_SKIP_JOB != 'true' }}
         working-directory: app
         env:
           PYTHONUNBUFFERED: "1"
@@ -91,7 +98,7 @@ jobs:
           exit "$rc"
 
       - name: Schedule next worker slice
-        if: ${{ always() && !cancelled() && github.event.inputs.skip_job != 'true' && secrets.SKIP_JOB != 'true' && vars.SKIP_JOB != 'true' && secrets.DISABLE_LOOP != 'true' && vars.DISABLE_LOOP != 'true' }}
+        if: ${{ always() && !cancelled() && github.event.inputs.skip_job != 'true' && env.SECRET_SKIP_JOB != 'true' && vars.SKIP_JOB != 'true' && env.SECRET_DISABLE_LOOP != 'true' && vars.DISABLE_LOOP != 'true' }}
         env:
           GH_API_TOKEN: ${{ secrets.GH_PAT || github.token }}
           WORKER_OUTCOME: ${{ steps.worker_run.outcome }}
